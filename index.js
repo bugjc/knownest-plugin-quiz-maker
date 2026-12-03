@@ -4,7 +4,8 @@
  * quiz-maker 内化阶段插件（v0.2）
  *
  * 核心：generate_cloze_quiz —— 从文档确定性生成"选择填空"题（零 LLM 依赖）：
- *   句子切分 → 关键术语识别 → 挖空 → 干扰项取自全文术语 → 闸1 质检（通过即入库开练）
+ *   句子切分 → 术语库匹配（画像 concepts ∪ 作者强调 ∪ 并列标签，见 lib/cloze-terms）→ 挖空
+ *   → 同类干扰项 → 闸1 质检（通过即入库开练）
  *   → 返回 start_practice 意图，内容区立即进入做题模式。
  * 每题强制 sourceSnippet（原文句子），入库经 ADR-102 校验（answer/去重），
  * 失败计入 rejected 并如实汇报——绝不产生占位题。
@@ -25,66 +26,25 @@ const qcQuestionBatch = (std && std.qc && std.qc.qcQuestionBatch) || ((list) => 
 const normalizeForQc = (std && std.qc && std.qc.normalizeForQc)
   || ((t) => { const m = String(t || '').toLowerCase().match(/[\p{L}\p{N}]/gu); return m ? m.join('') : '' })
 // 学习闭环工具（2026-10-11 自 baize 内核迁入：工具所有者=quiz-maker，停用即学习工具面消失）
-const { registerPracticeTools } = require('./tools/practice-tools')
+const { registerPracticeTools, createMaterialCollector } = require('./tools/practice-tools')
 const { registerLearningTools } = require('./tools/learning-tools')
 const { registerLearningCoachTools } = require('./tools/study-coach-tools')
-const { matchInventoryQuestions } = require('./lib/match')
+const { matchInventoryQuestions, parseProfile } = require('./lib/match')
 const caliber = require('./lib/learning-caliber')
+// 挖空术语模型（2026-11-25 P11）：「什么是一个术语」与选词/干扰项的唯一权威，纯函数无 I/O
+const cloze = require('./lib/cloze-terms')
 // 题目导入解析器（2026-10-03 计划 B0：JSON/Anki TSV/CSV → 归一化题目 + 逐行错误 + 承载文档底稿）
 const parsers = require('./lib/import-parsers')
 // 题目店自持写层（B1 片 2：宿主属主 ctx 单点退役，全部自店写经本层 ctx.store 落地）
 const qstore = require('./lib/question-store')
+// 页面载荷构造层（2026-12-03 防逃逸拆分：零裸中文硬门禁，全部 UI 走 $t{quiz-maker.*}）
+const { buildQuestionBankPage, buildMistakeAttributionPage, filterRepoNameOf } = require('./pages/question-bank')
 
 /** 模块级上下文：nav.entry 页数据方法（plugin:invoke 直调）运行于 activate 作用域外 */
 let moduleCtx = null
 
 /** 导入会话 stash（importBank 解析 → 预览确认 confirmBankImport 两跳间承载；插件重载即失效，确认时如实报错引导重选） */
 const importSessions = new Map()
-
-/** CJK 词元与英文单词提取 */
-function extractTerms(text) {
-  const terms = new Set()
-  for (const m of String(text).matchAll(/[\u4e00-\u9fff]{2,8}/g)) terms.add(m[0])
-  for (const m of String(text).matchAll(/[A-Za-z][A-Za-z0-9_-]{3,20}/g)) terms.add(m[0])
-  return [...terms]
-}
-
-/** 判断句子是否适合出题 */
-function usableSentence(s) {
-  const t = s.trim()
-  if (t.length < 15 || t.length > 120) return false
-  if (/^[#\-\|>`!\[]/.test(t)) return false
-  if (/^[0-9\s]+$/.test(t)) return false
-  return true
-}
-
-/** 碎片词检测：含虚词/疑问词的连续段不是合格术语（如"事务就是要保证一""为什么你改了我还"） */
-function isFragment(term) {
-  return /[为什么怎么如何如果就是还要还能不是而是这个那个我们他们一个以及但是然后因此所以或者并且进行通过对于关于]/.test(term)
-    || /[一|的|了|是]$/.test(term)
-}
-
-/** 从句子中挑一个可挖空的关键术语（优先在全文多次出现的真实概念词）。
- *  干扰项按全文出现频次优先——最常出现的概念最易混淆，避免按词序取词产生的「送分题」。 */
-function pickTerm(sentence, globalTerms, termFreq) {
-  const inSentence = extractTerms(sentence)
-    .filter((t) => !isFragment(t) && !/^(这个|那个|我们|他们|可以|使用|进行|通过|对于|以及|一个|如果|因此|但是|然后|这些|那些)$/.test(t))
-  const candidates = inSentence.filter((t) => {
-    const occurrences = sentence.split(t).length - 1
-    return occurrences === 1 && t.length >= 2
-  })
-  if (candidates.length === 0) return null
-  // 优先选择在全文其他位置也出现的词（真实概念词会重复），单次出现的碎片降权
-  const freq = (t) => globalTerms.includes(t) ? 0 : 1
-  candidates.sort((a, b) => freq(a) - freq(b) || b.length - a.length)
-  const term = candidates[0]
-  const distractors = globalTerms
-    .filter((t) => t !== term && !isFragment(t) && Math.abs(t.length - term.length) <= 4)
-    .sort((a, b) => ((termFreq && termFreq.get(b)) || 0) - ((termFreq && termFreq.get(a)) || 0))
-    .slice(0, 12)
-  if (distractors.length < 3) return null
-  return { term, distractors }
-}
 
 function shuffled(arr, seed) {
   const a = [...arr]
@@ -113,8 +73,23 @@ function localDateStr(d = new Date()) {
 
 /** 即时挖空出题（P2 核心引擎）：文档确定性挖空 → 闸1 质检 → 入库立即开练。
  *  2026-09-25 题库回流恢复（用户决策：练习复习是学习闭环核心）：题目经 insertQuestion 并入
- *  题库累积 SM-2 调度（重复题去重复用库内 id），作答双轨记账（question_attempts 题库轨 +
+ *  题库累积 间隔重复调度（重复题去重复用库内 id），作答双轨记账（question_attempts 题库轨 +
  *  practice_attempts 文档轨）。被 baize practice-tools 与本插件工具链消费 */
+// 可出题句扫描与术语形态已收敛到 lib/cloze-terms（prepareDoc，2026-11-25 P11）——
+// practiceInstant 与 probeDueEligibility（dryRun）共用同一口径（probe 判定=出题官判定，防分叉）。
+
+/** 文档可出题性落表（复习列表源头过滤 2026-11-18）：判定结果持久化为元数据，
+ *  getDueQueue 上游排除 eligible=0——清单式/过短文档不进今日页（用户方向：
+ *  「构造复习列表前排除无需复习的类型」）。checked_at 随文档 updated_at 比对新探。 */
+async function recordEligibility(docId, eligible, reason, scanned) {
+  try {
+    await moduleCtx.store.exec(
+      'INSERT OR REPLACE INTO quiz_maker_doc_eligibility (doc_id, eligible, reason, scanned, checked_at) VALUES (?, ?, ?, ?, ?)',
+      [docId, eligible ? 1 : 0, String(reason || ''), Number(scanned) || 0, new Date().toISOString()],
+    )
+  } catch { /* 落表失败不阻断出题（过滤是优化不是硬依赖） */ }
+}
+
 async function practiceInstant(args = {}) {
   // 标量归一（v0.24.3）：声明式 capability 行动作（学习报告「去练」）按行传参为字符串
   // documentId——与既有对象形态 {documentId|documentPath|count} 并存，两口径同语义
@@ -136,11 +111,13 @@ async function practiceInstant(args = {}) {
 
   // ---- 库存题优先收割（v0.21.0，v9-T4 画像消费面）：目标文档画像 × 候选题来源文档画像
   // 确定性打分（同文档/概念重合/难度/盲答验证），高匹配库存题直接复用开练（不重复入库，
-  // 作答照走题库轨 SM-2）；余量才生成新挖空——权威源题目质量优先于机械新生（ADR-103 v4）
+  // 作答照走题库轨间隔重复调度）；余量才生成新挖空——权威源题目质量优先于机械新生（ADR-103 v4）
   let reused = []
+  let targetRows = []
   try {
-    const targetRows = (await moduleCtx.query(
-      'SELECT profile_json AS profileJson, keywords_json AS keywordsJson FROM taxonomy_semantics WHERE doc_id = ?',
+    targetRows = (await moduleCtx.query(
+      // 画像行兼作术语白名单来源（见下方 cloze.prepareDoc）：多版本并存时取最新标注版本
+      'SELECT profile_json AS profileJson, keywords_json AS keywordsJson, annotation_version AS annotationVersion FROM taxonomy_semantics WHERE doc_id = ?',
       [doc.id]
     )) || []
     const candidates = (await moduleCtx.query(
@@ -166,53 +143,41 @@ async function practiceInstant(args = {}) {
   try { content = await moduleCtx.readFile(doc.filePath) } catch { content = '' }
   if (!content && remain > 0) return { output: '', error: `文档内容不可读: ${doc.filePath}` }
 
-  // 即时挖空的内容加固（真机实证：清单/表格/emoji/双链型 Markdown 的残句会产出病句挖空题）
-  const cleanSentence = (x) => String(x || '')
-    .replace(/\[\[([^\]]*)\]\]/g, (_, inner) => {
-      // wikilink 取显示别名（[[路径/别名]] 或 [[路径\别名]] 的最后一段）
-      const parts = String(inner).split(/[\\/]/)
-      return parts[parts.length - 1] || ''
-    })
-    .replace(/[✅❌⚠️🔥💡📌🎯🚀✨⭐️☑️✔️]/gu, '')
-    .replace(/\*\*|__|`/g, '')
-    .replace(/^\s*[-*+]\s+/, '')
-    .replace(/^\s*\d+[.、)\]]\s*/, '')
-    .replace(/\s*\|\s*/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const isTermLike = (t) => {
-    const n = normalizeForQc(t)
-    if (n.length < 2 || n.length > 12) return false
-    if (/[的了吗呢吧与和或是]$/.test(t) || /^[的与和或是]/.test(t)) return false
-    return true
-  }
+  // 术语白名单取自目标文档画像，取最新标注版本的一行。真数据边界（2026-11-25）：画像 concepts 是小写/无空格
+  // 形态（逐字在场率仅 59%），由术语模型归一化匹配、答案取原句片段；行缺或损坏按「无画像」降级为纯结构证据
+  const versionOf = (r) => Number(r && (r.annotationVersion ?? r.annotation_version)) || 0
+  const profileRow = targetRows.reduce((best, r) => (versionOf(r) > versionOf(best) ? r : best), null)
+  const profileJson = profileRow && (profileRow.profileJson ?? profileRow.profile_json)
+  const keywordsJson = profileRow && (profileRow.keywordsJson ?? profileRow.keywords_json)
+  let tech = ''
+  try { tech = String((JSON.parse(keywordsJson || '{}') || {}).tech || '') } catch { /* 关键词损坏=无主题词 */ }
 
-  const globalTerms = [...new Set(extractTerms(content.replace(/---[\s\S]*?---/, '')))]
-  const termFreq = new Map()
-  for (const t of extractTerms(content.replace(/---[\s\S]*?---/, ''))) {
-    termFreq.set(t, (termFreq.get(t) || 0) + 1)
-  }
-  // 种子含当日：同日同文档出题确定（可重复巩固），跨日自然换题换序
+  // 术语库与可出题句（lib/cloze-terms 单源）。旧「连续汉字串当术语」引擎已退役：没有词边界，靠 8 字上限
+  // 贪婪截断——真数据 2026-11-25《1. Netty 基本介绍》全量 14 题零合格（答案截断/动词短语成答案/干扰项取标题元数据词）。
+  // 无术语证据的文档出零题是设计结果：宁缺毋滥，深度出题走 LLM 出题官
+  const clozeDoc = cloze.prepareDoc(content, {
+    concepts: parseProfile(profileJson).concepts,
+    tech,
+    title: doc.title,
+  })
+  // 种子含当日：同日同文档出题确定（去重回环依赖），跨日换题换序。句子池小时两个日期的洗牌
+  // 可能撞出同一前缀（quiz-maker.test.js 出题多样性回归实证）——再叠加按日轮转起点结构性保证跨日差异
   const seedBase = hashSeed(`${doc.filePath}#${localDateStr()}#instant`)
-  const sentences = shuffled(
-    content
-      .replace(/---[\s\S]*?---/, '')
-      .replace(/```[\s\S]*?```/g, '')
-      .split(/[。！？\n]+/)
-      .map(cleanSentence)
-      .map((x) => x.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim())
-      .filter(usableSentence)
-      .filter((x) => !/[\[\]]|基础技术\/|基础知识\//.test(x)) // 双链剥不净的残句直接跳过
-      .filter((x) => (x.match(/[的了是与和着在很最就都又也并因此所以但如果]?[的了是与和着在]|能|会|应|需|可|将|向|从|把|被|为/g) || []).length >= 2), // 散文性：条目/标签堆砌行（规划清单）无可挖语境，宁缺毋滥
-    seedBase + 107,
-  )
+  const dayRot = (() => {
+    const [y, m, d] = localDateStr().split('-').map(Number)
+    return Math.floor((Date.UTC(y, m - 1, d) / 86400000)) || 0
+  })()
+  const shuffledSentences = shuffled(clozeDoc.sentences, seedBase + 107)
+  const sentences = clozeDoc.sentences.length > 1
+    ? [...shuffledSentences.slice(dayRot % shuffledSentences.length), ...shuffledSentences.slice(0, dayRot % shuffledSentences.length)]
+    : shuffledSentences
 
   // 负样本（P2-Q）：曾差评的题不再重复出——差评关联的作答快照题干前 20 字为黑名单键
   let badQKeys = new Set()
   try {
     const badRows = (await moduleCtx.query(
       `SELECT a.question_snapshot AS snap FROM quiz_maker_question_feedback f
-       JOIN quiz_maker_practice_attempts a ON a.id = f.attempt_id
+       JOIN learning_attempts a ON a.id = f.attempt_id
        WHERE f.document_id = ? AND f.kind != 'good_question' AND a.question_snapshot IS NOT NULL`,
       [doc.id]
     )) || []
@@ -224,35 +189,85 @@ async function practiceInstant(args = {}) {
   // 生成候选（接地校验防切片逻辑漂移）→ 闸1 规则质检 → 通过者直接组会话题
   const candidates = []
   const rejected = []
+  const sameAnswer = [] // 同答案的题排后：一组题里几个空都是同一个词没有区分价值，余量再补
   let avoidedBad = 0
   let seed = seedBase
   for (const sentence of sentences) {
     if (candidates.length >= remain) break
-    const pick = pickTerm(sentence, globalTerms, termFreq)
-    if (!pick) { rejected.push('无可挖空的关键术语'); continue }
-    if (!isTermLike(pick.term)) { rejected.push(`挖空词非术语形态:「${pick.term.slice(0, 14)}」`); continue }
-    const candidateQuestion = sentence.replace(pick.term, '______')
-    if (badQKeys.has(normalizeForQc(candidateQuestion).slice(0, 20))) { avoidedBad++; rejected.push('历史差评句不再出'); continue }
-    if (!isGroundedIn(sentence, content)) { rejected.push('原文片段与原文不符'); continue }
-    const options = shuffled([pick.term, ...pick.distractors.slice(0, 3)], seed += 13)
-    candidates.push({
+    const pick = cloze.pickCloze(sentence, clozeDoc)
+    if (!pick) { rejected.push('无可挖空的完整术语'); continue }
+    if (badQKeys.has(normalizeForQc(pick.question).slice(0, 20))) { avoidedBad++; rejected.push('历史差评句不再出'); continue }
+    if (!isGroundedIn(pick.sentence, content)) { rejected.push('原文片段与原文不符'); continue }
+    const item = {
       type: 'single_choice',
-      question: candidateQuestion,
-      options,
-      answer: pick.term,
-      explanation: `原文：${sentence}`,
-      sourceSnippet: sentence,
-    })
+      question: pick.question,
+      options: shuffled([pick.answer, ...pick.distractors], seed += 13),
+      answer: pick.answer,
+      explanation: `原文：${pick.sentence}`,
+      sourceSnippet: pick.sentence,
+    }
+    if (candidates.some((c) => c.answer === item.answer)) sameAnswer.push(item)
+    else candidates.push(item)
   }
-  const { passed, rejected: qcRejected } = qcQuestionBatch(candidates)
+  for (const item of sameAnswer) {
+    if (candidates.length >= remain) break
+    candidates.push(item)
+  }
+  let { passed, rejected: qcRejected } = qcQuestionBatch(candidates)
   for (const r of qcRejected) rejected.push(`${r.question.slice(0, 16)}…（${r.reasons[0]}）`)
 
+  // 大师终审软门（2026-10-29 出题质量收口）：知识管理大师可用即审，reject 拒收；
+  // 不可用（无 Provider/缺面）按既有闸门放行——确定性挖空答案=原文术语，正确性由接地
+  // 校验保证（「无需 LLM」承诺不破坏），大师审查是质量增强非硬门（与 LLM 出题硬门分级）
+  let masterCut = 0
+  if (passed.length > 0 && typeof moduleCtx.reviewAsMaster === 'function') {
+    try {
+      const collector = createMaterialCollector(moduleCtx)
+      const evidence = await collector.collect({
+        keywordTexts: [doc.title || '', ...passed.slice(0, 3).map((q) => q.question)],
+        excludeDocId: null,
+        maxDocs: 2,
+        maxSnippetsPerDoc: 1,
+      })
+      const mr = await moduleCtx.reviewAsMaster(passed.map((q) => ({
+        type: q.type,
+        question: q.question,
+        options: q.options,
+        answer: q.answer,
+        explanation: q.explanation,
+        sourceSnippet: q.sourceSnippet,
+        evidence: [`原文（目标文档）：${q.sourceSnippet}`, ...evidence],
+      })))
+      if (mr && mr.available !== false) {
+        const rejectedIdx = new Set((mr.verdicts || [])
+          .filter((v) => v && v.verdict && v.verdict !== 'approve')
+          .map((v) => Number(v.index))
+          .filter((n) => Number.isFinite(n) && n >= 1))
+        const kept = passed.filter((_, i) => !rejectedIdx.has(i + 1))
+        masterCut = passed.length - kept.length
+        passed = kept
+      }
+    } catch { /* 审查失败不阻断确定性出题（软门语义） */ }
+  }
+
+  // dry-run（2026-11-18 复习列表源头过滤）：probeDueEligibility 复用本函数全链判定——
+  // 候选生成+QC 质检即止（不进大师软门/不入库/不开练），口径与真实出题零分叉。
+  // passed>0 即可出题（master 是质量增强软门，不可用态放行——dry-run 口径与软门语义一致）。
+  // 注意：必须在拒绝分支之前判（拒绝场景 dry-run 要返回 ok:false）
+  if (args.dryRun === true) {
+    const ineligible = remain > 0 && passed.length === 0 && reuseCount === 0
+    if (ineligible) await recordEligibility(doc.id, false, '无满足条件的叙述句', sentences.length)
+    return { dryRun: true, ok: !ineligible, eligibleCount: reuseCount + passed.length }
+  }
+
   if (remain > 0 && passed.length === 0 && reuseCount === 0) {
-    return { output: '', error: `《${doc.title}》暂无法即时出题：文档内容偏清单/过短，暂无满足条件的句子（已扫描 ${sentences.length} 句）` }
+    // 判定落表（复习列表源头过滤）：清单式/过短=不可出题，今日页上游排除本篇
+    await recordEligibility(doc.id, false, '无满足条件的叙述句', sentences.length)
+    return { output: '', retryable: false, error: `《${doc.title}》暂无法即时出题：文档内容偏清单/过短，暂无满足条件的句子（已扫描 ${sentences.length} 句）` }
   }
 
   // 入库（2026-09-25 题库回流恢复）：每题经 insertQuestion 落题库（ADR-102 同文档去重），
-  // 重复题复用库内真实 id 继续开练（回执披露）；真实 id 使作答回流题级 SM-2 调度
+  // 重复题复用库内真实 id 继续开练（回执披露）；真实 id 使作答回流题级 间隔重复调度
   const banked = []
   let dupCount = 0
   let insertFailed = 0
@@ -323,15 +338,19 @@ async function practiceInstant(args = {}) {
     dupCount > 0 ? `🔁 ${dupCount} 题此前已生成过（去重复用库内题）` : '',
     avoidedBad > 0 ? `🚫 已避开 ${avoidedBad} 句历史差评句` : '',
     qcCut > 0 ? `🛡️ 闸1 拦截 ${qcCut} 题不合格候选（${qcRejected.slice(0, 2).map((r) => r.reasons[0]).join('；')}）` : '',
+    masterCut > 0 ? `🧑‍⚖️ ${masterCut} 题被知识管理大师终审拒收（材料支撑不足或题面不达标）` : '',
     insertFailed > 0 ? `⚠️ ${insertFailed} 题入库失败未开练（字段校验未过）` : '',
-    '作答回流题库 SM-2 调度（题库页「今日复习」可见），同时按文档记账驱动文档复习节奏。'
+    '作答回流题库间隔重复调度（题库页「今日复习」可见），同时按文档记账驱动文档复习节奏。'
   ].filter(Boolean).join('\n')
 
+  await recordEligibility(doc.id, true, '', sentences.length)
   return {
     output: summary,
     ui: {
       intent: 'start_practice',
       questions,
+      // kind=会话类型（2026-11-25 练习页统一，加性字段）：页头标题按类型取词典键，来源由题目 documentPath 派生；title 原样保留（恢复浮条兜底/替换确认卡）
+      kind: 'instant',
       title: `《${doc.title}》即时练习（${questions.length} 题${reuseCount ? `·库存匹配 ${reuseCount}` : ''}）`,
     },
   }
@@ -340,7 +359,7 @@ async function practiceInstant(args = {}) {
 // ---- 题库页（2026-09-25 恢复：P3-S3b 曾随题库退役移除，用户决策恢复入口——
 //      存量题库的浏览/复习/导出/导入/下架恢复管理面；P3 即时出题主链路不受影响） ----
 
-/** 掌握度等级（体系感进阶：未作答 → 学习中 → 已掌握 → 精通；SM-2 repetition 口径） */
+/** 掌握度等级（体系感进阶：未作答 → 学习中 → 已掌握 → 精通；repetition 连续计数口径） */
 function masteryLevel(q) {
   if (q.status === 'retired') return '已下架'
   if (!q.attempts) return '未作答'
@@ -349,209 +368,16 @@ function masteryLevel(q) {
   return '学习中'
 }
 
-/** 筛选值归一（PackPage 契约，2026-09-26）：filters 多筛选传 { repo, type, status } 对象，
- *  旧 filter 单筛选传仓库名字符串。统一取仓库作用域（'' = 全部仓库） */
-function filterRepoNameOf(arg) {
-  if (arg && typeof arg === 'object') return String(arg.repo || '').trim()
-  return String(arg || '').trim()
-}
-
-/** nav.entry 页数据入口（ADR-202 Phase 2 第二消费者）：题库一览，出题域数据无需 LLM。
- *  跨仓口径：getQuestions/getDocuments 均为全局面（题目不按仓分库，一次 SQL 跨仓混排）；
- *  仓库筛选（payload.filter 契约，2026-09-18）：PackPage 下拉切换即以 [仓库名] 重拉本方法——
- *  '' / 缺省 = 全部仓库；命中仓库名则行与计数均按该仓作用域（来源文档属仓或 repo_id 快照属仓）。
- *  题型/状态筛选（payload.filters 契约，2026-09-26）：对象传参 { repo, type, status }，
- *  题型按原值精确匹配、状态 confirmed/retired 二值，均客户端过滤（窗口内）。
- *  payload.action（PackPage 页级动作契约）：一键开始到期练习（当前页就地进入做题） */
+/** nav.entry 页数据入口（2026-12-03 防逃逸拆分至 pages/question-bank.js，零裸中文硬门禁） */
 async function pageQuestionBank(filterArg) {
-  // 守卫：moduleCtx 在 activate 时注入；冷激活重拉的首个调用若早于 activate 完成会拿到 null——
-  // 返回可重试的业务错误而非崩溃（2026-09-19 插件页偶发报错防御）
-  if (!moduleCtx) return { error: '练习正在激活，请稍后刷新重试' }
-  let repos = []
-  try { repos = (await moduleCtx.listRepositories()) || [] } catch { repos = [] }
-  const wantedRepo = filterRepoNameOf(filterArg)
-  const wantedType = (filterArg && typeof filterArg === 'object') ? String(filterArg.type || '').trim() : ''
-  const wantedStatus = (filterArg && typeof filterArg === 'object') ? String(filterArg.status || '').trim() : ''
-  const scopedRepo = wantedRepo ? repos.find((r) => r.name === wantedRepo) : null
-  // 缺包边界（B1 片 2）：自店表缺失（迁移未完成/未安装态）时显式引导，不裸抛 sqlite 错
-  const missing = await qstore.storeMissingNotice(moduleCtx)
-  if (missing) return { error: missing }
-  const all = (await caliber.getQuestions(moduleCtx.query, { limit: 500, repoId: scopedRepo ? scopedRepo.id : undefined })) || []
-  // 题型/状态筛选（客户端，窗口内）：状态 '' = 全部，confirmed 反义排除 retired（兼容历史状态值）
-  const filtered = all.filter((q) =>
-    (!wantedType || q.type === wantedType) &&
-    (!wantedStatus || (wantedStatus === 'retired' ? q.status === 'retired' : q.status !== 'retired')))
-  let docs = []
-  try { docs = (await moduleCtx.getDocuments()) || [] } catch { docs = [] }
-  const repoNameById = new Map(repos.map((r) => [r.id, r.name]))
-  const docById = new Map(docs.map((d) => [d.id, d]))
-  const now = Date.now()
-  const TYPE = { single_choice: '单选', multi_choice: '多选', true_false: '判断', fill_blank: '填空', ordering: '排序', short_answer: '简答', mixed: '混合', dictation: '听写' }
-  const windowDue = all.filter((q) => q.status !== 'retired' && q.nextReviewAt && new Date(q.nextReviewAt).getTime() <= now).length
-  // 权威计数（筛选时同仓作用域；全库口径；query 不可用时退回 500 窗口计数）
-  let total = all.length
-  let dueTotal = windowDue
-  try {
-    // 题库数原子口径（口径统一批 D10：未下架题数，scope 同式）——
-    // B1 片 2 起自店读（ctx.query COUNT），宿主属主方法随属主块退役
-    total = Number(await qstore.getBankCount(moduleCtx, scopedRepo ? scopedRepo.id : undefined)) || 0
-  } catch { /* 保持窗口计数 */ }
-  try {
-    // 题级到期数（题库轨 questions 自身调度列）：「今日复习」开练动作输入口径，保留全表 COUNT 不随 500 窗口低估
-    const scopeWhere = scopedRepo
-      ? `WHERE (document_id IN (SELECT id FROM documents WHERE repo_id = ?) OR repo_id = ?)`
-      : ''
-    const scopeParams = scopedRepo ? [scopedRepo.id, scopedRepo.id] : []
-    const rows = (await moduleCtx.query(
-      `SELECT SUM(CASE WHEN status != 'retired' AND next_review_at IS NOT NULL AND next_review_at != '' AND next_review_at <= ? THEN 1 ELSE 0 END) AS due
-       FROM quiz_maker_questions ${scopeWhere}`,
-      [new Date().toISOString(), ...scopeParams]
-    )) || []
-    if (rows[0] && rows[0].due != null) dueTotal = Number(rows[0].due) || 0
-  } catch { /* 保持窗口计数 */ }
-  const rows = filtered.map((q) => {
-    const doc = docById.get(q.documentId)
-    const repoName = doc ? repoNameById.get(doc.repoId) : null
-    const raw = doc ? (repoName ? `${repoName}·${doc.title || ''}` : String(doc.title || '')) : ''
-    return {
-      id: q.id,
-      question: String(q.question || '').slice(0, 42) + (String(q.question || '').length > 42 ? '…' : ''),
-      // 热身定位（A4）：确定性挖空题（plugin_id=quiz-maker）在类型列明确标注，与 LLM 深度题区分质量预期
-      type: (TYPE[q.type] || q.type) + (q.pluginId === PLUGIN_ID ? '·热身' : ''),
-      source: raw.length > 20 ? raw.slice(0, 20) + '…' : raw,
-      docTitle: String(doc?.title || ''),
-      mastery: masteryLevel(q),
-      due: q.nextReviewAt && new Date(q.nextReviewAt).getTime() <= now ? '是' : '否',
-      status: q.status === 'retired' ? '已下架' : '在库',
-    }
-  })
-  // 题库健康度（北极星，2026-09-18 出题质量迭代）：差评率/验证占比/近 7·30 天新题正确率。
-  // D2（2026-10-03 计划 v1.1）：拆两行——基础三组（质量面）+ 效果三组（学习效果面），指标一个不砍。
-  // 拉取失败不阻塞页面（summary 缺省，表格照常渲染）
-  const healthLine = await (async () => {
-    try {
-      const h = await caliber.getQuestionBankHealth(moduleCtx.query, scopedRepo ? scopedRepo.id : undefined)
-      if (!h || !h.total) return ''
-      const fmtRate = (v) => (v === null || v === undefined ? '—' : `${v}%`)
-      const recentTxt = (h.recent || [])
-        .map((r) => `近${r.days}天 ${fmtRate(r.accuracy)}（${r.questions} 题）`)
-        .join(' · ')
-      const eff = h.effect || {}
-      const dist = h.cognitiveDist || {}
-      const repair = eff.weakRepairRate != null ? `${eff.weakRepairRate}%（弱 ${eff.weakTotal}）` : '—（无薄弱 KP）'
-      const ret7 = (eff.retention || []).find((r) => r.rate != null && r.pairs > 0) // 首个非空桶（数据常集中近期）
-      const distTxt = `记忆 ${dist.memory || 0}/理解 ${dist.understanding || 0}/应用 ${dist.application || 0}${dist.untagged ? `/未标 ${dist.untagged}` : ''}`
-      const base = `题库健康度：差评率 ${fmtRate(h.feedbackRate)} · 已验证 ${fmtRate(h.verifiedRate)} · 新题正确率 ${recentTxt}`
-      const effect = `效果信号：薄弱修复 ${repair}${ret7 && ret7.rate != null ? ` · 间隔保持（${ret7.bucket}）${ret7.rate}%` : ''} · 层级分布 ${distTxt}`
-      return `${base}\n${effect}`
-    } catch {
-      return ''
-    }
-  })()
-  // 空态双路径引导（§3.3）：空态是新考试用户的第一触点，导入与 AI 出题两条能力都要在这露出
-  const summary = total === 0
-    ? '题库还是空的，两条路起步：①把现成题目（Anki 导出的 TSV / CSV / Excel）从「导入题库」收编进来；②把学习材料存入仓库，让 AI 从文档出题。'
-    : healthLine
-  // 「清空已下架」条件动作的全局计数（确认文案披露用；仅下架筛选视图查询）
-  let retiredTotal = 0
-  if (wantedStatus === 'retired') {
-    try {
-      const countRows = (await moduleCtx.query(`SELECT COUNT(*) AS n FROM quiz_maker_questions WHERE status = 'retired'`, [])) || []
-      retiredTotal = Number(countRows[0] && countRows[0].n) || 0
-    } catch { retiredTotal = 0 }
-  }
-  return {
-    title: `题库 · 共 ${total} 题` + (total > all.length ? `（显示最新 ${all.length}）` : '') + (scopedRepo ? ` · ${scopedRepo.name}` : '') + ((wantedType || wantedStatus) ? ` · 筛选 ${rows.length} 题` : ''),
-    summary,
-    // 状态色标（columns[].tones 契约，2026-09-26）：状态/掌握度/到期一眼可辨；
-    // sortable/sortValues（v2.9 表格排序契约 2026-10-01）：列可点表头排序，enum 按声明值序；
-    // 默认序保持 SQL created_at DESC（不声明 orderBy）
-    columns: [
-      { key: 'question', label: '题目', sortable: 'text' },
-      { key: 'type', label: '类型', width: 90, sortable: 'text' },
-      { key: 'source', label: '来源', width: 150, ellipsis: true, sortable: 'text' },
-      { key: 'mastery', label: '掌握度', width: 90, sortable: 'enum', sortValues: ['精通', '已掌握', '学习中', '未作答', '已下架'], tones: { 精通: 'geekblue', 已掌握: 'green', 学习中: 'orange' } },
-      { key: 'due', label: '到期', width: 70, sortable: 'enum', sortValues: ['是', '否'], tones: { 是: 'volcano' } },
-      { key: 'status', label: '状态', width: 80, sortable: 'enum', sortValues: ['在库', '已下架'], tones: { 在库: 'green', 已下架: 'red' } },
-    ],
-    rows,
-    rowKeyField: 'id',
-    // 多筛选器（payload.filters 契约，2026-09-26）：仓库（SQL 作用域）+ 题型/状态（客户端过滤），
-    // 切换任一下拉即以 { repo, type, status } 对象重拉本方法
-    filters: [
-      { key: 'repo', label: '仓库', options: [{ value: '', label: '全部仓库' }, ...repos.filter((r) => r && r.name).map((r) => ({ value: r.name, label: r.name }))] },
-      { key: 'type', label: '题型', options: [{ value: '', label: '全部题型' }, ...Object.entries(TYPE).map(([value, label]) => ({ value, label }))] },
-      { key: 'status', label: '状态', options: [{ value: '', label: '全部状态' }, { value: 'confirmed', label: '在库' }, { value: 'retired', label: '已下架' }] },
-    ],
-    // 冲刺窗口内动作升级为「考前冲刺」（startBankPractice 同窗口判定，点击即清库）
-    action: await (async () => {
-      const sprint = await readSprintInfo()
-      const label = sprint.active
-        ? `考前冲刺（距 ${sprint.daysLeft} 天 · 共 ${total} 题）`
-        // 复习语义回归（UX 走查 #1）+ 积压感知（#4）：到期>0 用「今日复习」承载 SM-2 心智；积压超单批(20)时披露本批量
-        : (dueTotal > 0
-          ? (dueTotal > 20 ? `今日复习 · 到期 ${dueTotal} 题（本批 20）` : `今日复习 · 到期 ${dueTotal} 题`)
-          : '开始做题')
-      return { label, method: 'startBankPractice' }
-    })(),
-    // 行点击单题开练（rowClick 契约）：点击题为首题，后续按 SM-2 调度序连练到期题（就地做题）
-    rowClick: { method: 'practiceQuestion', paramKey: 'id' },
-    // 行级动作（rowActions 数组契约 v8.1-T5）：在库行「来源」预览态直达来源文档 +「下架」退出复习调度；
-    // 已下架行「恢复」重新入库
-    rowActions: [
-      { label: '来源', method: 'locateSourceDoc', paramKey: 'id', when: { key: 'status', value: '在库' } },
-      { label: '下架', method: 'retireBankQuestion', paramKey: 'id', when: { key: 'status', value: '在库' } },
-      { label: '恢复', method: 'restoreBankQuestion', paramKey: 'id', when: { key: 'status', value: '已下架' } },
-    ],
-    // 学习统计四卡（学习 Tab 退役迁移，2026-09-20 计划：口径=practice:overview 同源——
-    // 单查询取行、JS 内聚计算，避免多段 scope 参数拼接不可核验）
-    stats: await (async () => {
-      try {
-        const scopeWhere = scopedRepo ? `WHERE (q.document_id IN (SELECT id FROM documents WHERE repo_id = ?) OR q.repo_id = ?)` : ''
-        const scopeParams = scopedRepo ? [scopedRepo.id, scopedRepo.id] : []
-        const rows = (await moduleCtx.query(
-          `SELECT q.id, q.status, q.next_review_at,
-                  COUNT(a.id) AS attempts,
-                  SUM(CASE WHEN a.correct = 1 THEN 1 ELSE 0 END) AS correct,
-                  COUNT(CASE WHEN a.correct IS NOT NULL THEN 1 END) AS graded
-           FROM quiz_maker_questions q LEFT JOIN quiz_maker_question_attempts a ON a.question_id = q.id
-           ${scopeWhere} GROUP BY q.id`,
-          scopeParams
-        )) || []
-        const now = Date.now()
-        const acc = (r) => (Number(r.graded) > 0 ? Math.round((100 * Number(r.correct)) / Number(r.graded)) : null)
-        const active = rows.filter((r) => r.status !== 'retired')
-        return [
-          { label: '题目池', value: rows.length },
-          { label: '今日到期', value: active.filter((r) => r.next_review_at && new Date(r.next_review_at.replace(' ', 'T')).getTime() <= now).length },
-          { label: '薄弱题', value: rows.filter((r) => Number(r.attempts) >= 2 && (acc(r) === null || acc(r) < 60)).length },
-          { label: '已作答', value: rows.filter((r) => Number(r.attempts) > 0).length },
-        ]
-      } catch { return undefined }
-    })(),
-    // 次动作区（学习 Tab 退役迁移：导出/导入/出题指令，secondaryActions 契约 2026-09-20）；
-    // 清空已下架（2026-09-26 用户反馈）为破坏性动作——confirm 声明由 PackPage Popconfirm 闸门先行；
-    // 导出所选题目（P0-1，2026-10-02）：intent 声明走平台意图（Deck 携带表格勾选的题目 id →
-    // 平台分享 Modal 题目模式→share-service questionIds 优先导出），插件不经手导出通道
-    secondaryActions: [
-      // 收敛（2026-10-03 计划 §3.3：常态 9→4）：题型偏好纯退役（设置页 configSchema「复习先客观题」已承载，
-      // 且实为做题队列排序偏好与出题无关）；导出三合一（有勾选 Deck 携 selection 走 share.export 意图，
-      // 无勾选 Deck 回退 method → 平台导出 Modal 二选一格式）；补题两合一（handoff 直达 + 指令随剪贴板）
-      { label: '导入题库', method: 'importBank', kind: 'file', accept: '.json,.txt,.csv,.tsv,.xlsx,.xls' },
-      { label: '导出', method: 'exportBankChoose', intent: 'share.export' },
-      { label: 'Agent 补题', method: 'pageAgentSupplement' },
-      { label: '错题归因', method: 'pageMistakeAttribution' },
-      // 条件出现（§3.3）：仅「已下架」筛选视图渲染，破坏性动作与作用对象同屏；确认文案带全局计数+跨仓
-      // 明示——pagePurgeRetired 现为全局无参清空，防「所见即所删」预期违背（v1.1 评审 P1-4）
-      ...(wantedStatus === 'retired' ? [{
-        label: '清空已下架',
-        method: 'pagePurgeRetired',
-        confirm: `将永久删除全部已下架题目（全库共 ${retiredTotal} 道，含其他仓库，作答历史保留），不可恢复。确定清空？`,
-      }] : []),
-    ],
-    // 行勾选（Deck selection 契约 v2.10）：勾选集随上方「导出所选题目」intent 动作分发
-    selection: true,
-  }
+  return buildQuestionBankPage({
+    moduleCtx,
+    caliber,
+    qstore,
+    readSprintInfo,
+    pluginId: PLUGIN_ID,
+    isInstantCloze: (g) => (g || '') === '即时挖空',
+  }, filterArg)
 }
 
 /** nav.entry 行级动作（rowActions 契约 v8.1-T5 反馈⑤）：题目来源文档 → 预览态直达。
@@ -572,63 +398,9 @@ async function locateSourceDoc(questionId) {
   return { ui: { intent: 'focus_object', objectType: 'doc', objectId: docPath, label: doc.title, mode: 'preview' } }
 }
 
-/** 错题归因页（v8.1-T5 反馈⑥）：correct=0 作答 → 来源文档标引词/概念确定性匹配 → 按概念分组。
- *  主信号=来源文档标引词（强信号，题干 LIKE 误中率高仅作补充）；未匹配错题单列（诚实披露）。
- *  数据全部只读（practice_attempts 自包含快照 + taxonomy_semantics 标引词），零 LLM 成本 */
+/** 错题归因页（2026-12-03 防逃逸拆分至 pages/question-bank.js，零裸中文硬门禁） */
 async function pageMistakeAttribution() {
-  if (!moduleCtx) return { error: '练习未激活' }
-  const wrong = (await moduleCtx.query(
-    `SELECT document_id AS documentId, question_snapshot AS snapshot, COUNT(*) AS n
-     FROM quiz_maker_practice_attempts WHERE correct = 0
-     GROUP BY document_id, question_snapshot ORDER BY n DESC LIMIT 500`
-  )) || []
-  if (wrong.length === 0) return { title: '错题归因', columns: [{ key: 'concept', label: '概念' }, { key: 'n', label: '错题数' }], rows: [], message: '暂无错题记录——保持住！' }
-  // 文档 → 标引词（taxonomy_semantics v6+）
-  const docIds = [...new Set(wrong.map((r) => r.documentId).filter(Boolean))]
-  const kwRows = (await moduleCtx.query(
-    `SELECT s.doc_id AS docId, s.keywords_json FROM taxonomy_semantics s
-     WHERE s.annotation_version >= 6 AND s.doc_id IN (${docIds.map(() => '?').join(',')})`,
-    docIds
-  )) || []
-  const kwByDoc = new Map(kwRows.map((r) => [r.docId, (() => { try { return JSON.parse(r.keywordsJson || r.keywords_json || '{}') } catch { return {} } })()]))
-  const norm = (x) => String(x || '').trim().toLowerCase().replace(/s+/g, '')
-  // 概念分组（确定性）：错题文档标引词（领域/主题/技术/标签）为分组键
-  const groups = new Map()
-  const unmatched = []
-  for (const r of wrong) {
-    const kw = kwByDoc.get(r.documentId)
-    const words = kw ? [kw.domain, kw.topic, kw.tech, ...(kw.tags || [])].map(norm).filter((w) => w.length >= 2) : []
-    const snapshot = (() => { try { return JSON.parse(r.snapshot || '{}').question || '' } catch { return String(r.snapshot || '') } })()
-    if (words.length === 0) { unmatched.push({ snapshot, n: Number(r.n) }); continue }
-    for (const w of words) {
-      const cur = groups.get(w) || { concept: w, n: 0, docs: new Set(), sample: snapshot }
-      cur.n += Number(r.n)
-      cur.docs.add(r.documentId)
-      if (!cur.sample) cur.sample = snapshot
-      groups.set(w, cur)
-    }
-  }
-  const rows = [...groups.values()]
-    .sort((a, b) => b.n - a.n)
-    .map((g) => ({ concept: g.concept, n: g.n, docCount: g.docs.size, sample: String(g.sample || '').slice(0, 30) }))
-  if (unmatched.length > 0) rows.push({ concept: '（未匹配错题）', n: unmatched.reduce((a, b) => a + b.n, 0), docCount: new Set(unmatched.map((u) => u.documentId)).size, sample: String(unmatched[0]?.snapshot || '').slice(0, 30) })
-  return {
-    title: `错题归因 · ${wrong.length} 组错答（按概念分组）`,
-    columns: [
-      { key: 'concept', label: '概念 / 关键词', sortable: 'text' },
-      { key: 'n', label: '错题数', width: 80, sortable: 'number' },
-      { key: 'docCount', label: '涉及文档', width: 80, sortable: 'number' },
-      { key: 'sample', label: '错题样例', sortable: 'text' },
-    ],
-    rows,
-    // 默认序=错题数降序（与上方 .sort 一致，v2.9 orderBy 契约声明化）
-    orderBy: [{ key: 'n', order: 'desc' }],
-    rowKeyField: 'concept',
-    rowAction: { label: '按概念复习', method: 'startConceptPractice', paramKey: 'concept', when: { key: 'concept', op: 'neq', value: '（未匹配错题）' } },
-    // 死按钮修复（2026-10-03）：本页 payload 经 Deck v2.11 页面型结果通道就地换页呈现；
-    // 「返回题库」=再次返回页面型 payload（pageQuestionBank 主页面）——换页自带回程，无需独立返回栈
-    secondaryActions: [{ label: '返回题库', method: 'pageQuestionBank' }],
-  }
+  return buildMistakeAttributionPage({ moduleCtx })
 }
 
 /** 按概念复习（rowAction）：概念名 → 命中该标引词的文档（按错题数序）→ practiceInstant 即时出题开练 */
@@ -840,8 +612,8 @@ async function importBank(content, filename) {
       format: parsed.format,
       counts: { total: questions.length, failed: errors.length, duplicate: duplicateCount },
       errors: errors.slice(0, 20),
-      // 收敛点批：承载文档固定落 sys-hub 工作空间——预览不再提供选仓（如实单选项）
-      repos: ['sys-hub'],
+      // 收敛点批：承载文档固定落系统仓工作空间——预览不再提供选仓（如实单选项）
+      repos: ['knownest-sys-hub'],
     },
   }
 }
@@ -855,10 +627,11 @@ async function confirmBankImport(importId, repoName) {
   if (!session) return { error: '导入会话已失效（预览超时或插件已重载），请重新选择文件导入' }
   let repos = []
   try { repos = (await moduleCtx.listRepositories()) || [] } catch { repos = [] }
-  // 收敛点批 2026-10-10：承载文档绑回 sys-hub 工作空间（repoName 参数退役不再参与选仓——
-  // 仓库参数曾默认落第一仓漂移用户内容仓；系统产物只认 sys-hub，不回退）
-  const repo = repos.find((r) => r && r.name === 'sys-hub')
-  if (!repo || !repo.localPath) return { error: 'sys-hub 仓库不可用，无法落承载文档（系统产物只认 sys-hub）' }
+  // 收敛点批 2026-10-10：承载文档绑回系统仓工作空间（repoName 参数退役不再参与选仓——
+  // 仓库参数曾默认落第一仓漂移用户内容仓；系统产物只认系统仓，不回退）。
+  // 仓名镜像内核 core/constants.SYS_HUB_REPO_NAME（2026-11-04 旧名 sys-hub → knownest-sys-hub）
+  const repo = repos.find((r) => r && r.name === 'knownest-sys-hub')
+  if (!repo || !repo.localPath) return { error: 'knownest-sys-hub 系统仓不可用，无法落承载文档（系统产物只认系统仓）' }
   const safeBase = (session.filename
     .replace(/[\\/:*?"<>|\r\n]+/g, '_')
     .replace(/\.(csv|tsv|txt|json|md)$/i, '') || '导入题目').slice(0, 80)
@@ -973,34 +746,45 @@ async function pageGeneratePrompt(filterArg) {
   }
 }
 
-/** 到期题字段映射（与 start_practice_session 同构：optionsJson 反序列化、来源/知识点补充） */
+/** 到期题字段映射（与 start_practice_session 同构：optionsJson 反序列化、来源/知识点补充）。
+ *  snake 兜底（画像行动路由 2026-11-13）：caliber.getQuestionsForReview 出 q.* snake 行，
+ *  startBankPractice 直取链出 camel 别名行——双形态单点兼容，禁消费方各写第二份映射 */
 function toPracticeQuestion(q, docPathById) {
-  let options = q.options
-  if (!Array.isArray(options) && typeof q.optionsJson === 'string' && q.optionsJson) {
-    try { options = JSON.parse(q.optionsJson) } catch { options = undefined }
+  const camel = {
+    ...q,
+    documentId: q.documentId ?? q.document_id,
+    optionsJson: q.optionsJson ?? q.options_json,
+    sourceSnippet: q.sourceSnippet ?? q.source_snippet,
+    pluginId: q.pluginId ?? q.plugin_id,
+    createdAt: q.createdAt ?? q.created_at,
+    cognitiveLevel: q.cognitiveLevel ?? q.cognitive_level,
+  }
+  let options = camel.options
+  if (!Array.isArray(options) && typeof camel.optionsJson === 'string' && camel.optionsJson) {
+    try { options = JSON.parse(camel.optionsJson) } catch { options = undefined }
   }
   return {
-    id: q.id,
-    documentId: q.documentId,
-    documentPath: docPathById.get(q.documentId) || undefined,
-    knowledgePointId: q.knowledgePointId || null,
-    knowledgePointTitle: q.knowledgePointTitle || null,
-    type: q.type,
-    question: q.question,
+    id: camel.id,
+    documentId: camel.documentId,
+    documentPath: docPathById.get(camel.documentId) || undefined,
+    knowledgePointId: camel.knowledgePointId || null,
+    knowledgePointTitle: camel.knowledgePointTitle || null,
+    type: camel.type,
+    question: camel.question,
     options: Array.isArray(options) ? options.map((o) => String(o)) : undefined,
-    answer: q.answer,
-    explanation: q.explanation || undefined,
-    sourceSnippet: q.sourceSnippet || undefined,
-    pluginId: q.pluginId || PLUGIN_ID,
-    verified: Number(q.verified) === 1,
-    generator: q.generator || undefined,
-    createdAt: q.createdAt || undefined,
-    cognitiveLevel: q.cognitiveLevel || undefined,
+    answer: camel.answer,
+    explanation: camel.explanation || undefined,
+    sourceSnippet: camel.sourceSnippet || undefined,
+    pluginId: camel.pluginId || PLUGIN_ID,
+    verified: Number(camel.verified) === 1,
+    generator: camel.generator || undefined,
+    createdAt: camel.createdAt || undefined,
+    cognitiveLevel: camel.cognitiveLevel || undefined,
   }
 }
 
 /** 到期集 SQL 直取（startBankPractice / practiceQuestion 共用权威源）：
- *  SM-2 调度序（next_review_at 升序——最久到期优先），全库口径不受 500 行展示窗口截断 */
+ *  间隔重复调度序（next_review_at 升序——最久到期优先），全库口径不受 500 行展示窗口截断 */
 async function fetchDueRows(limit) {
   return (await moduleCtx.query(
     `SELECT q.id, q.document_id AS documentId, q.knowledge_point_id AS knowledgePointId, q.type, q.question,
@@ -1014,7 +798,7 @@ async function fetchDueRows(limit) {
 }
 
 /** 冲刺窗口判定经 study-coach/rhythm-config 资产门（2026-10-14 C3 资产化：宿主 ctx.studyRhythm 中转退役，
- *  节奏判定唯一权威=study-reminder 自持 lib/sprint，本包消费改道资产门） */
+ *  节奏判定唯一权威=study-coach 自持 lib/sprint，本包消费改道资产门） */
 async function readSprintInfo() {
   if (!moduleCtx) return { active: false }
   try {
@@ -1037,7 +821,7 @@ async function fetchQuestionById(id) {
 
 /** nav.entry 页级动作（payload.action 契约，plugin:invoke 直调）：到期题一键开练；
  *  冲刺窗口内升级为「考前清库」——全部在库题（到期优先：NULL 立即到期最前 + next_review_at 升序），
- *  上限 40（考试冲刺容量），SM-2 调度本身不动（清库作答后照常回流间隔）。
+ *  上限 40（考试冲刺容量），间隔重复调度本身不动（清库作答后照常回流间隔）。
  *  到期集经 ctx.query 直取（全库权威口径，不受 500 行展示窗口截断）；query 不可用退回窗口过滤。
  *  返回 { message } 或 { message, ui }——ui 交中枢意图分发器进入做题视图（与即时出题同链路） */
 async function startBankPractice() {
@@ -1075,7 +859,7 @@ async function startBankPractice() {
     const questions = due.map((q) => toPracticeQuestion(q, docPathById))
     return {
       message: `距考试 ${sprint.daysLeft} 天，考前清库：已就绪全部在库题中的前 ${questions.length} 题（到期优先）。`,
-      ui: { intent: 'start_practice', questions, title: `考前冲刺 · 距考试 ${sprint.daysLeft} 天（${questions.length} 题）` },
+      ui: { intent: 'start_practice', questions, kind: 'sprint', daysLeft: sprint.daysLeft, title: `考前冲刺 · 距考试 ${sprint.daysLeft} 天（${questions.length} 题）` },
     }
   }
   // 题型偏好（UX 走查 #5）：objective_first 开启时客观题前置（降低简答打头挫败感；默认关闭=全题型按调度序）
@@ -1089,11 +873,154 @@ async function startBankPractice() {
   const prefNote = objectiveFirst && questions.some((q) => !OBJECTIVE.has(String(q.type))) ? '（已按你的偏好把客观题排在前）' : ''
   return {
     message: `已就绪 ${questions.length} 道到期题，开始练习。${prefNote}`,
-    ui: { intent: 'start_practice', questions, title: `到期复习（${questions.length} 题）` },
+    ui: { intent: 'start_practice', questions, kind: 'due', title: `到期复习（${questions.length} 题）` },
   }
 }
 
-/** 题型偏好切换（secondaryActions，UX 走查 #5）：读-翻-写 practice_objective_first 配置 */
+/** 知识漫步·到达即测（2026-11-17 walk P0）：目标文档库存题 → start_practice 意图载荷。
+ *  库存题优先、零 LLM 零生成（漫步节奏不打断；practiceInstant 的生成链路不受影响）。
+ *  0 库存 → 业务错误引导（P1 接白泽自动出题）。消费方=study-coach 漫步面板（保留页体）。 */
+async function walkQuiz(args = {}) {
+  if (!moduleCtx) return { error: 'practice/not-activated' }
+  const missing = await qstore.storeMissingNotice(moduleCtx)
+  if (missing) return { error: missing }
+  if (typeof args === 'string') args = { docId: args }
+  if (Array.isArray(args)) args = args[0] || {}
+  const docId = String(args?.docId || '')
+  if (!docId) return { error: 'practice/missing-doc-id' }
+  let rows = []
+  try {
+    rows = (await moduleCtx.query(
+      `SELECT q.id, q.document_id AS documentId, q.knowledge_point_id AS knowledgePointId, q.type, q.question,
+              q.options_json AS optionsJson, q.answer, q.explanation, q.source_snippet AS sourceSnippet,
+              q.plugin_id AS pluginId, q.verified, q.generator, q.created_at AS createdAt, q.cognitive_level AS cognitiveLevel
+       FROM quiz_maker_questions q
+       WHERE q.status != 'retired' AND q.document_id = ?
+       ORDER BY (q.next_review_at IS NULL) DESC, q.next_review_at LIMIT 5`,
+      [docId],
+    )) || []
+  } catch {
+    return { error: 'practice/db-read-failed' }
+  }
+  if (!rows.length) return { error: 'practice/no-stock' }
+  let docs = []
+  try { docs = (await moduleCtx.getDocuments()) || [] } catch { docs = [] }
+  const docPathById = new Map(docs.map((d) => [d.id, d.filePath]))
+  const questions = rows.map((q) => toPracticeQuestion(q, docPathById))
+  return { questions }
+}
+
+/** 复习列表源头过滤·后台预探（2026-11-18 用户方向）：对到期队列前 N 篇跑出题官同口径
+ *  句子扫描（readFile+scan，零 LLM 零用户等待），落 eligibility 表——getDueQueue 排除
+ *  ineligible 后今日页只收可学习文档。已探测且文档未变更（checked_at ≥ updated_at）跳过。
+ *  消费方=study-coach 漫步面板入口列表加载后（后台静默，失败不阻断）。 */
+async function probeDueEligibility(args = {}) {
+  if (!moduleCtx) return { error: 'practice/not-activated' }
+  if (typeof args === 'string') args = { limit: args }
+  if (Array.isArray(args)) args = args[0] || {}
+  const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 30)
+  const force = args.force === true
+  let dueDocs = []
+  try {
+    dueDocs = (await moduleCtx.query(
+      `SELECT d.id AS id, d.title AS title, d.file_path AS filePath, d.updated_at AS updatedAt,
+              COALESCE(NULLIF(dr.next_review_at, ''), d.created_at) AS dueFrom
+       FROM documents d LEFT JOIN quiz_maker_doc_review dr ON dr.doc_id = d.id
+       LEFT JOIN learning_due_dismissal dd ON dd.doc_id = d.id
+       WHERE dd.doc_id IS NULL
+         AND julianday(COALESCE(NULLIF(dr.next_review_at, ''), d.created_at)) IS NOT NULL
+         AND julianday(COALESCE(NULLIF(dr.next_review_at, ''), d.created_at)) <= julianday('now')
+       ORDER BY julianday(COALESCE(NULLIF(dr.next_review_at, ''), d.created_at)) ASC
+       LIMIT ?`,
+      [limit],
+    )) || []
+  } catch {
+    return { error: 'practice/db-read-failed' }
+  }
+  let probed = 0
+  let ineligible = 0
+  for (const d of dueDocs) {
+    try {
+      const prev = (await moduleCtx.store.query(
+        'SELECT eligible, checked_at AS checkedAt FROM quiz_maker_doc_eligibility WHERE doc_id = ?',
+        [d.id],
+      )) || []
+      // 已有判定且比文档更新新 → 跳过（文档变更才重探）；force=判定口径迁移的显式重探口
+      if (!force && prev.length && String(prev[0].checkedAt || '') >= String(d.updatedAt || '')) continue
+      let content = ''
+      try { content = await moduleCtx.readFile(d.filePath) } catch { content = '' }
+      if (!content) {
+        await recordEligibility(d.id, false, '文档内容不可读', 0)
+        probed++; ineligible++
+        continue
+      }
+      // 判定=practiceInstant 全链 dry-run（候选生成+QC 质检，零 LLM 零落库零副作用）。
+      // 口径与真实出题零分叉（单一代码路径）——此前只判句子层/候选层均误放行（实测
+      // Apple Pay 375 字清单页 2 句全被 QC 毙）。dry-run 拒绝时 practiceInstant 内部落表。
+      const dry = await practiceInstant({ documentId: d.id, count: 3, dryRun: true })
+      const hasCandidate = !!(dry && dry.ok)
+      if (!hasCandidate) ineligible++
+      probed++
+    } catch { /* 单篇探测失败不阻断整批 */ }
+  }
+  return { probed, ineligible }
+}
+
+/** 今日页到期列表·无需学习（2026-11-17 到期列表 P2-修订）：dismiss 排除表落行。
+ *  性质判断独立于 FSRS 调度态（doc_review 不动，题目保留）；重 dismiss 幂等。
+ *  消费方=study-coach 漫步面板入口列表（出列+SQL 层补位）。 */
+async function dismissDueDoc(args = {}) {
+  if (!moduleCtx) return { error: 'practice/not-activated' }
+  if (typeof args === 'string') args = { docId: args }
+  if (Array.isArray(args)) args = args[0] || {}
+  const docId = String(args?.docId || '')
+  if (!docId) return { error: 'practice/missing-doc-id' }
+  try {
+    // R2 账本归核：dismissal=核表 learning_due_dismissal，写面唯一通道=ctx.learning（禁直写核表）
+    await moduleCtx.learning.setDueDismissal(docId, true)
+  } catch {
+    return { error: 'practice/db-write-failed' }
+  }
+  return { dismissed: docId }
+}
+
+/** 今日页到期列表·撤销无需学习（2026-11-17）：dismiss 对称恢复（误点回收+验收探针自清通道）。
+ *  仅删排除行，题目与 FSRS 调度全程未动。 */
+async function undismissDueDoc(args = {}) {
+  if (!moduleCtx) return { error: 'practice/not-activated' }
+  if (typeof args === 'string') args = { docId: args }
+  if (Array.isArray(args)) args = args[0] || {}
+  const docId = String(args?.docId || '')
+  if (!docId) return { error: 'practice/missing-doc-id' }
+  try {
+    await moduleCtx.learning.setDueDismissal(docId, false)
+  } catch {
+    return { error: 'practice/db-write-failed' }
+  }
+  return { undismissed: docId }
+}
+
+/** 知识漫步·错题变边信号（P1）：错题 → KP → 同概念其他成员文档（≠当前文档），共享概念数=置信度。
+ *  纯 SQL 零 LLM；无候选=诚实缺省（概念无其他成员文档时不硬造边）。消费方=漫步面板 summary 回流。 */
+async function walkEdgeSuggest(args = {}) {
+  if (!moduleCtx) return { error: 'practice/not-activated' }
+  if (Array.isArray(args)) args = args[0] || {}
+  const docId = String(args?.docId || '')
+  const ids = Array.isArray(args?.questionIds) ? args.questionIds.map(String).filter(Boolean) : []
+  if (!docId || !ids.length) return { suggestions: [] }
+  try {
+    /* KP 池 = 错题的 KP ∪ 当前文档的 KP（真实库题目常无 KP，文档级 KP 是概念锚的兜底——
+     * 错题变边语义=「这篇文档讲的概念你错了」，题级缺省不阻断功能） */
+    const rows = (await moduleCtx.query(
+      'SELECT d.id AS docId, d.title AS title, COUNT(DISTINCT kc1.concept_id) AS shared FROM (SELECT DISTINCT kp_id FROM kp_concepts WHERE kp_id IN (SELECT knowledge_point_id FROM quiz_maker_questions WHERE id IN (' + ids.map(() => '?').join(',') + ')) UNION SELECT DISTINCT kp_id FROM kp_concepts WHERE kp_id IN (SELECT id FROM knowledge_points WHERE document_id = ?)) kc0 JOIN kp_concepts kc1 ON kc1.kp_id = kc0.kp_id JOIN kp_concepts kc2 ON kc2.concept_id = kc1.concept_id AND kc2.kp_id != kc1.kp_id JOIN knowledge_points kp2 ON kp2.id = kc2.kp_id AND kp2.document_id IS NOT NULL AND kp2.document_id != ? JOIN documents d ON d.id = kp2.document_id GROUP BY d.id, d.title ORDER BY shared DESC, d.title LIMIT 3',
+      ids.concat([docId, docId]),
+    )) || []
+    return { suggestions: rows.map((r) => ({ docId: String(r.docId), title: String(r.title || r.docId), shared: Number(r.shared) })) }
+  } catch {
+    return { suggestions: [] }
+  }
+}
+
 async function toggleObjectiveFirst() {
   if (!moduleCtx) return { error: '练习未激活' }
   let cur = false
@@ -1101,6 +1028,68 @@ async function toggleObjectiveFirst() {
   const next = !cur
   await moduleCtx.setConfig({ practice_objective_first: next })
   return { message: `题型偏好已切换为「${next ? '先客观题' : '全部题型'}」——下次开始做题生效。` }
+}
+
+// ---- 移动投影数据入口（波次 β 桌面侧，2026-11-02-mobile-projection-openness-plan）----
+// manifest.surfaces.mobile.projections[today].data.method 声明消费（plugin:invoke 同轨桌面执行，
+// 手机侧零插件运行时——ADR-026 §一红线：投影=数据+词汇非代码）。
+
+/** 手机题型词汇（题级到期行 → 冻结子集表格卡展示面；仅投影展示，不做新题型归类） */
+const MOBILE_TYPE_LABELS = { single_choice: '单选', multi_choice: '多选', true_false: '判断', qa: '简答', blank: '填空' }
+
+/**
+ * 今日做题投影（deck-mobile 冻结子集词汇，与 mobile/declarative/deck-mobile-core.ts
+ * Mobile* 词汇类型对齐）：今日统计卡（到期四数字）+ 到期题目表格卡（行级「开练」）+
+ * 页级「开练」主行动作。数据口径复用插件既有学习统计/到期读族（lib/learning-caliber：
+ * getDueBreakdown 到期四数字 + getQuestionsForReview 题级到期队列），禁自拼第二份 SQL。
+ * 「开练」动作语义=既有链路原样接入：页级 action.method=startBankPractice（返回
+ * ui.intent='start_practice' 意图承载，作答走既有 attempt 隧道），行级
+ * rowActions[].method=practiceQuestion（单题开练，后续按 间隔重复调度连练）。
+ * 投影行只取展示最小字段（id/题面/题型/到期时刻）——答案/选项/解析永不上投影
+ * （手机是「去练」入口不是「背题」入口）。逐节独立降级：单节失败置空不拖垮整投影。
+ */
+async function getMobileTodayProjection() {
+  if (!moduleCtx) return { summary: '练习未激活', cards: [], unsupported: true }
+  let due = { dueAll: 0, dueWithHistory: 0, relearnDue: 0, neverPracticed: 0 }
+  try { due = (await caliber.getDueBreakdown(moduleCtx.query)) || due } catch { /* 到期四数字降级归零 */ }
+  let dueRows = []
+  try { dueRows = (await caliber.getQuestionsForReview(moduleCtx.query, 10)) || [] } catch { dueRows = [] }
+  const cards = [
+    {
+      type: 'stats',
+      title: '今日复习',
+      items: [
+        { label: '到期题目', value: due.dueAll },
+        { label: '待巩固', value: due.dueWithHistory },
+        { label: '重学', value: due.relearnDue },
+        { label: '未开始', value: due.neverPracticed },
+      ],
+    },
+  ]
+  if (dueRows.length > 0) {
+    cards.push({
+      type: 'table',
+      title: '到期题目',
+      rowKeyField: 'id',
+      columns: [
+        { key: 'question', label: '题面', tier: 'essential', ellipsis: true },
+        { key: 'typeLabel', label: '题型', tier: 'essential' },
+        { key: 'dueAt', label: '到期', tier: 'extended' },
+      ],
+      rows: dueRows.map((q) => ({
+        id: String(q.id || ''),
+        question: String(q.question || ''),
+        typeLabel: MOBILE_TYPE_LABELS[q.type] || String(q.type || ''),
+        dueAt: String(q.next_review_at || q.nextReviewAt || ''),
+      })),
+      rowActions: [{ label: '开练', method: 'practiceQuestion', paramKey: 'id' }],
+    })
+  }
+  return {
+    summary: due.dueAll > 0 ? `今日到期 ${due.dueAll} 题，开练清偿` : '今日无到期题目，保持节奏',
+    cards,
+    action: { label: '开练', method: 'startBankPractice' },
+  }
 }
 
 // ---- 补题选取器（批次 A，2026-09-25 迭代计划 §2；Phase 2 题源雷达共用） ----
@@ -1121,7 +1110,7 @@ async function selectExpansionTargets(args = {}) {
     const rhythm = await moduleCtx.invokeAsset('study-coach/rhythm-config', 'getRhythmConfig', []).catch(() => null)
     const fuse = rhythm && rhythm.backlogFuse
     if (fuse && fuse.tripped) {
-      return { error: `复习债超限：到期 ${fuse.dueCount} 题 > 清偿能力（日均 ${fuse.dailyAvg} 题 × 2 = ${fuse.threshold}）——请先完成「今日复习」清偿积压，再补新题` }
+      return { error: `复习债超限：到期 ${fuse.dueCount} 题 > 清偿能力（日均 ${fuse.dailyAvg} 题 × 2 = ${fuse.threshold}）——请先完成「今日复习」清偿积压，再补新题。本错误为设计内保险丝，清偿前重试无效（不要重复调用，如实告知用户即可）` }
     }
   } catch { /* 节奏通道不可用不阻塞（向后兼容旧宿主/测试桩） */ }
   const limit = Math.min(Math.max(Number(args.limit) || 3, 1), 3) // D4：单次 ≤3 KP
@@ -1176,10 +1165,32 @@ async function selectExpansionTargets(args = {}) {
   try { docs = (await moduleCtx.getDocuments()) || [] } catch { docs = [] }
   const docById = new Map(docs.map((d) => [d.id, d]))
 
-  const candidates = [
+  let candidates = [
     ...uncovered.map((kp) => ({ ...kp, reason: 'uncovered' })),
     ...weak.map((kp) => ({ ...kp, reason: 'weak' })),
   ]
+  // 画像信号层 S7（参考消费者·自狗粮，走公开资产通道）：内核画像 v2 的 priorityScore（单源派生，
+  // 此处只取数）驱动补题域优先——薄弱/衰退域的知识点候选排前（sortByDomainPriority 稳定排序，
+  // 同分保持 created_at 原序=确定性）；invokeAsset 失败/无数据 = 不排序（现状序逐字，不裸抛——
+  // 降级语义）。域解析同款贡献口径（taxonomy_semantics.domain，未标引=未分类）；排序生效时
+  // 返回带 profileDriven（expand_question_bank 任务书据此出画像依据行，生效可观测）
+  let profileDriven = false
+  try {
+    const priority = caliber.buildDomainPriorityMap(await moduleCtx.invokeAsset('kernel/user-profile', 'getProfile', []))
+    if (priority) {
+      const docIds = [...new Set(candidates.map((kp) => kp.documentId).filter(Boolean).map(String))]
+      const domainRows = docIds.length
+        ? ((await moduleCtx.query(
+            `SELECT ts.doc_id AS docId, COALESCE(NULLIF(ts.domain, ''), '未分类') AS domain
+             FROM taxonomy_semantics ts WHERE ts.doc_id IN (${docIds.map(() => '?').join(',')})`,
+            docIds
+          )) || [])
+        : []
+      const domainsByDoc = new Map(domainRows.map((r) => [String(r.docId), String(r.domain)]))
+      candidates = caliber.sortByDomainPriority(candidates, priority, (kp) => domainsByDoc.get(String(kp.documentId)) || '未分类')
+      profileDriven = true
+    }
+  } catch { /* 画像通道不可用 = 现状序（降级语义，不裸抛） */ }
   const now = Date.now()
   const targets = []
   const skipped = []
@@ -1239,6 +1250,7 @@ async function selectExpansionTargets(args = {}) {
     coverage: { uncoveredTotal, weakTotal, selected: targets.length, skippedNoMaterial, skippedCooldown },
     targets,
     skipped: skipped.slice(0, 10),
+    ...(profileDriven ? { profileDriven: true } : {}),
   }
 }
 
@@ -1298,7 +1310,7 @@ async function authorQuestionsForDoc(documentPath) {
 }
 
 /** nav.entry 行点击动作（payload.rowClick 契约，plugin:invoke 直调）：单题开练。
- *  出题序定论（与 startBankPractice 同序）：点击题为第 1 题，后续按 SM-2 调度序连练到期题
+ *  出题序定论（与 startBankPractice 同序）：点击题为第 1 题，后续按 间隔重复调度序连练到期题
  *  （next_review_at 升序，最久到期优先；确定性出题，非随机——防背题由选项洗牌承担），
  *  排除点击题防重复、排除已下架题，连练至多 20 题。 */
 async function practiceQuestion(questionId) {
@@ -1327,6 +1339,7 @@ async function practiceQuestion(questionId) {
     ui: {
       intent: 'start_practice',
       questions,
+      kind: 'bank',
       title: questions.length > 1 ? `单题开始 · 到期连练（共 ${questions.length} 题）` : '单题练习',
     },
   }
@@ -1335,7 +1348,7 @@ async function practiceQuestion(questionId) {
 module.exports = {
   id: PLUGIN_ID,
   name: '练习',
-  version: '0.43.0',
+  version: '0.54.1',
 
   // ---- 数据资产查询面（capability-asset-layering T6 叙事归属：内核底座经本插件目录暴露）----
   async listQuestions(args) {
@@ -1347,7 +1360,69 @@ module.exports = {
   },
   async listDueQuestions(args) {
     const limit = Math.min(Number(args && args.limit) || 50, 200)
-    return (await caliber.getQuestionsForReview(moduleCtx.query, limit)) || []
+    const domain = args && typeof args.domain === 'string' ? args.domain : undefined
+    return (await caliber.getQuestionsForReview(moduleCtx.query, limit, undefined, null, domain || undefined)) || []
+  },
+
+  /** 域内薄弱文档清单（画像粒度下钻 2026-11-13，评审缺口 3——指挥落到具体对象）：
+   *  薄弱口径单源=caliber.getWeakDocs（原子口径 kernel 移植），域过滤同款 join；
+   *  行补 filePath（看原文/即时出题动作参数，getDocuments 单源）；消费方=画像 Tab
+   *  薄弱明细子页（quizCap 门控通道，与行动路由同款）。domain 缺失=空数组降级不裸抛。 */
+  async listWeakDocsByDomain(args) {
+    const domain = args && typeof args.domain === 'string' ? args.domain.trim() : ''
+    if (!moduleCtx || !domain) return []
+    let weak = []
+    try {
+      weak = (await caliber.getWeakDocs(moduleCtx.query, 20, domain)) || []
+    } catch {
+      weak = []
+    }
+    if (weak.length === 0) return []
+    let docs = []
+    try { docs = (await moduleCtx.getDocuments()) || [] } catch { docs = [] }
+    const pathById = new Map(docs.map((d) => [d.id, d.filePath]))
+    return weak.map((w) => ({ ...w, filePath: pathById.get(w.id) || undefined }))
+  },
+
+  /** 域级到期开练（画像行动路由 2026-11-13，评审产出「信号到动作最后一米」）：画像 Tab
+   *  下一步优先行级动作入口——域过滤到期队列（caliber 单点）→ toPracticeQuestion 单源转换
+   *  → start_practice 意图（与 startBankPractice 同构；覆盖守卫/补位路由由意图分发器既有
+   *  链路承载，零新代码）。无到期=轻提示引导出题，不造空会话。 */
+  async startDomainDuePractice(args) {
+    const domain = args && typeof args.domain === 'string' ? args.domain.trim() : ''
+    if (!domain) return { error: '缺少域参数' }
+    if (!moduleCtx) return { error: '练习未激活' }
+    const missing = await qstore.storeMissingNotice(moduleCtx)
+    if (missing) return { error: missing }
+    let due = []
+    try {
+      due = (await caliber.getQuestionsForReview(moduleCtx.query, 20, undefined, null, domain)) || []
+    } catch {
+      due = []
+    }
+    if (due.length === 0) {
+      return { message: `「${domain}」暂无到期题目——在练习页对该域文档出题后，即可按域开练。` }
+    }
+    let docs = []
+    try { docs = (await moduleCtx.getDocuments()) || [] } catch { docs = [] }
+    const docPathById = new Map(docs.map((d) => [d.id, d.filePath]))
+    const questions = due.map((q) => toPracticeQuestion(q, docPathById))
+    return {
+      message: `已就绪 ${questions.length} 道「${domain}」到期题，开练。`,
+      // 回流归因（画像回流验证管道 2026-11-13）：source 随意图→会话→作答落 practice_source 列，
+      // 效果对比口径 getPracticeSourceEffect 单点（常量 PRACTICE_SOURCE_PROFILE 同源）
+      ui: { intent: 'start_practice', questions, kind: 'due', scope: domain, title: `${domain} · 今日复习（${questions.length} 题）`, source: 'profile-domain' },
+    }
+  },
+
+  /** 画像回流效果口径（评审缺口 2）：practice_source 分组聚合，消费方=study_coach 第⑦段 */
+  async getPracticeSourceEffect() {
+    if (!moduleCtx) return []
+    try {
+      return (await caliber.getPracticeSourceEffect(moduleCtx.query)) || []
+    } catch {
+      return []
+    }
   },
 
   // ---- 题域写门（P3 2026-10-14 设立，B1 片 2 2026-10-15 起自持实现）：非属主消费方经
@@ -1362,6 +1437,19 @@ module.exports = {
       return { id: '', created: false, duplicate: false, reason: '题域写面不可用（自持店表未就绪）' }
     }
     return qstore.insertQuestion(moduleCtx, args)
+  },
+  /** 文档整理合并后的题库重绑（唯一调用方=主进程文档整理服务；同题退役不物理删——
+   *  作答流水仍挂在源题 id 上，删题会丢学习轨迹）。返回 {rebound, deduped, reviewRows, attemptRows} */
+  async rebindQuestions(args) {
+    if (!moduleCtx || !moduleCtx.store) {
+      return { rebound: 0, deduped: 0, reviewRows: 0, attemptRows: 0, error: '题域写面不可用（自持店表未就绪）' }
+    }
+    return qstore.rebindQuestions(moduleCtx, args)
+  },
+  /** 逐题重绑（合并撤销专用）：撤销按来源文档逐题回迁，禁按文档批量重绑 */
+  async rebindQuestionIds(args) {
+    if (!moduleCtx || !moduleCtx.store) return { rebound: 0, error: '题域写面不可用（自持店表未就绪）' }
+    return qstore.rebindQuestionIds(moduleCtx, args)
   },
   /** 退回题目（差评题退出复习队列；mistake-analyzer retire_question 消费） */
   async retireQuestion(args) {
@@ -1413,7 +1501,7 @@ module.exports = {
       try { out.dueQueue = (await caliber.getDueQueue(moduleCtx.query, clamp(a.limit, 1, 200, 50))) || [] } catch { out.dueQueue = [] }
     }
     if (want.has('relearnQueue')) {
-      // 重学清单队列（B2 债→雾，study-coach 雾区消费）：>14 天未清偿文档，最久未清偿在前
+      // 重学清单队列（B2 债→雾，study-coach 重温区消费）：>14 天未清偿文档，最久未清偿在前
       try { out.relearnQueue = (await caliber.getRelearnQueue(moduleCtx.query, clamp(a.limit, 1, 100, 20))) || [] } catch { out.relearnQueue = [] }
     }
     if (want.has('debtStats')) {
@@ -1435,11 +1523,11 @@ module.exports = {
         `SELECT DATE(answered_at, 'localtime') AS day,
                 COUNT(DISTINCT document_id) AS n,
                 COUNT(DISTINCT CASE WHEN was_due = 1 THEN document_id END) AS cleared
-         FROM quiz_maker_practice_attempts GROUP BY day`
+         FROM learning_attempts GROUP BY day`
       )
     }
     if (want.has('firstTaggedDay')) {
-      const rows = await q1(`SELECT DATE(MIN(answered_at), 'localtime') AS day FROM quiz_maker_practice_attempts WHERE was_due IS NOT NULL`)
+      const rows = await q1(`SELECT DATE(MIN(answered_at), 'localtime') AS day FROM learning_attempts WHERE was_due IS NOT NULL`)
       out.firstTaggedDay = (rows[0] && rows[0].day && String(rows[0].day)) || null
     }
     if (want.has('dueFroms')) {
@@ -1490,7 +1578,7 @@ module.exports = {
       const one = async (sql) => { const rows = await q1(sql); return rows[0] || {} }
       out.bankQuality = {
         verified: await one(`SELECT COUNT(*) total, SUM(CASE WHEN verified=1 THEN 1 ELSE 0 END) v FROM quiz_maker_questions WHERE status!='retired'`),
-        dead: await one(`SELECT COUNT(*) total, SUM(CASE WHEN NOT EXISTS(SELECT 1 FROM quiz_maker_question_attempts a WHERE a.question_id=q.id) AND NOT EXISTS(SELECT 1 FROM quiz_maker_practice_attempts pa WHERE json_extract(pa.question_snapshot,'$.id')=q.id) THEN 1 ELSE 0 END) dead FROM quiz_maker_questions q WHERE q.status='confirmed'`),
+        dead: await one(`SELECT COUNT(*) total, SUM(CASE WHEN NOT EXISTS(SELECT 1 FROM quiz_maker_question_attempts a WHERE a.question_id=q.id) AND NOT EXISTS(SELECT 1 FROM learning_attempts pa WHERE json_extract(pa.question_snapshot,'$.id')=q.id) THEN 1 ELSE 0 END) dead FROM quiz_maker_questions q WHERE q.status='confirmed'`),
         probe: await one(`SELECT COUNT(*) n FROM quiz_maker_question_feedback f JOIN quiz_maker_questions q ON q.id=f.question_id WHERE q.generator='题源雷达' AND q.status='retired'`),
         stale: await one(`SELECT COUNT(*) n FROM quiz_maker_questions WHERE status!='retired' AND next_review_at IS NOT NULL AND next_review_at < datetime('now','-7 day')`),
       }
@@ -1520,14 +1608,14 @@ module.exports = {
       const ids = Array.isArray(a.documentIds) ? a.documentIds.map(String).filter(Boolean).slice(0, 200) : []
       out.attempts = ids.length === 0 ? [] : await q1(
         `SELECT document_id AS docId, question_snapshot AS snap, correct, response_text AS response
-         FROM quiz_maker_practice_attempts WHERE question_type = ? AND document_id IN (${ids.map(() => '?').join(',')}) ORDER BY rowid`,
+         FROM learning_attempts WHERE question_type = ? AND document_id IN (${ids.map(() => '?').join(',')}) ORDER BY rowid`,
         [String(a.type || ''), ...ids]
       )
     }
     if (want.has('clearedCount')) {
       // 累计清偿文档数（study-analytics loadClearedCount 原查询 verbatim 迁入：
       // 全表去重口径——同一文档跨天多次清偿只计一次）
-      const rows = await q1(`SELECT COUNT(DISTINCT document_id) AS n FROM quiz_maker_practice_attempts WHERE was_due = 1`)
+      const rows = await q1(`SELECT COUNT(DISTINCT document_id) AS n FROM learning_attempts WHERE was_due = 1`)
       out.clearedCount = Number(rows[0]?.n) || 0
     }
     if (want.has('docMistakes')) {
@@ -1536,7 +1624,7 @@ module.exports = {
       const docId = String(a.documentId || '')
       out.docMistakes = docId ? await q1(
         `SELECT question_snapshot AS questionSnapshot, answered_at AS answeredAt
-         FROM quiz_maker_practice_attempts WHERE document_id = ? AND correct = 0
+         FROM learning_attempts WHERE document_id = ? AND correct = 0
          ORDER BY answered_at DESC LIMIT 20`,
         [docId]
       ) : []
@@ -1566,7 +1654,7 @@ module.exports = {
         `SELECT DISTINCT kp.id, kp.title, kp.document_id AS documentId
          FROM knowledge_points kp
          JOIN quiz_maker_questions q ON q.knowledge_point_id = kp.id
-         JOIN quiz_maker_practice_attempts a ON json_extract(a.question_snapshot, '$.id') = q.id
+         JOIN learning_attempts a ON json_extract(a.question_snapshot, '$.id') = q.id
          WHERE q.status != 'retired'
            AND a.answered_at >= datetime('now', '-30 day')
          GROUP BY kp.id
@@ -1577,13 +1665,13 @@ module.exports = {
     if (want.has('effectRows')) {
       // 30 天效果分析行（question-radar radar-effect 原查询 verbatim 迁入）
       out.effectRows = await q1(
-        `SELECT kp.id AS kpid, COALESCE(NULLIF(q.generator,''),'未署名') AS gen, a.correct, a.answered_at FROM knowledge_points kp JOIN quiz_maker_questions q ON q.knowledge_point_id=kp.id JOIN quiz_maker_practice_attempts a ON json_extract(a.question_snapshot,'$.id')=q.id WHERE q.status!='retired' AND a.answered_at>=datetime('now','-30 day') ORDER BY a.answered_at`
+        `SELECT kp.id AS kpid, COALESCE(NULLIF(q.generator,''),'未署名') AS gen, a.correct, a.answered_at FROM knowledge_points kp JOIN quiz_maker_questions q ON q.knowledge_point_id=kp.id JOIN learning_attempts a ON json_extract(a.question_snapshot,'$.id')=q.id WHERE q.status!='retired' AND a.answered_at>=datetime('now','-30 day') ORDER BY a.answered_at`
       )
     }
     if (want.has('weakDomains')) {
       // 30 天薄弱域分布（question-radar 报告原查询 verbatim 迁入）
       out.weakDomains = await q1(
-        `SELECT COALESCE(NULLIF(ts.domain,''),'(未标引)') AS domain, COUNT(*) AS weakKps FROM (SELECT kp.id, kp.document_id FROM knowledge_points kp JOIN quiz_maker_questions q ON q.knowledge_point_id=kp.id JOIN quiz_maker_practice_attempts a ON json_extract(a.question_snapshot,'$.id')=q.id WHERE q.status!='retired' AND a.answered_at>=datetime('now','-30 day') GROUP BY kp.id HAVING COUNT(a.id)>=2 AND SUM(CASE WHEN a.correct=1 THEN 1 ELSE 0 END)*100<COUNT(a.id)*60) w LEFT JOIN taxonomy_semantics ts ON ts.doc_id=w.document_id GROUP BY COALESCE(NULLIF(ts.domain,''),'(未标引)') ORDER BY weakKps DESC LIMIT 6`
+        `SELECT COALESCE(NULLIF(ts.domain,''),'(未标引)') AS domain, COUNT(*) AS weakKps FROM (SELECT kp.id, kp.document_id FROM knowledge_points kp JOIN quiz_maker_questions q ON q.knowledge_point_id=kp.id JOIN learning_attempts a ON json_extract(a.question_snapshot,'$.id')=q.id WHERE q.status!='retired' AND a.answered_at>=datetime('now','-30 day') GROUP BY kp.id HAVING COUNT(a.id)>=2 AND SUM(CASE WHEN a.correct=1 THEN 1 ELSE 0 END)*100<COUNT(a.id)*60) w LEFT JOIN taxonomy_semantics ts ON ts.doc_id=w.document_id GROUP BY COALESCE(NULLIF(ts.domain,''),'(未标引)') ORDER BY weakKps DESC LIMIT 6`
       )
     }
     if (want.has('kpQuestionCount')) {
@@ -1626,11 +1714,14 @@ module.exports = {
     return out
   },
   /**
-   * 画像贡献资产（画像迁移计划 D6 反转 P2 贡献机制 v1）：内核 LearnerProfileService 经资产
-   * 目录识别本资产（manifest profileContribution: true）并聚合——替代内核经视图别名直读练习表。
-   * 契约冻结：输出 Array<{ domain, attempts7d, attempts30d, weakCount }>，domain 对齐
-   * taxonomy_semantics.domain（未标引落「未分类」）；口径与原内核直读 SQL 逐字同源（表名自店），
-   * 供方查询失败=输出空数组（贡献分量如实归零，不裸抛——内核侧按契约行卫校验）。
+   * 画像贡献资产（画像迁移计划 D6 反转 P2 贡献机制 v1 → 画像信号层 S2 契约 v2 一次成型定稿）：
+   * 内核 LearnerProfileService 经资产目录识别本资产（manifest profileContribution: true）并
+   * 聚合——替代内核经视图别名直读练习表。契约 v2：输出
+   * Array<{ domain, attempts7d, attempts30d, weakCount, accuracy30d }>，domain 对齐
+   * taxonomy_semantics.domain（未标引落「未分类」）；accuracy30d=近 30 天正确率（0-100，
+   * 与 attempts30d 同窗口同源聚合一查询；窗口无作答=null 能力未知，绝不报 0 全错——
+   * 认识论边界）；口径与原内核直读 SQL 逐字同源（表名自店），供方查询失败=输出空数组
+   * （贡献分量如实归零，不裸抛——内核侧按契约行卫校验）。
    */
   async getProfileContribution() {
     const now = new Date()
@@ -1641,8 +1732,9 @@ module.exports = {
     const attemptRows = await q1(
       `SELECT ${DOM} AS domain,
               SUM(CASE WHEN pa.answered_at >= ? THEN 1 ELSE 0 END) AS attempts7d,
-              COUNT(*) AS attempts30d
-       FROM quiz_maker_practice_attempts pa
+              COUNT(*) AS attempts30d,
+              SUM(CASE WHEN pa.correct = 1 THEN 1 ELSE 0 END) AS correct30d
+       FROM learning_attempts pa
        JOIN documents d ON d.id = pa.document_id
        LEFT JOIN taxonomy_semantics ts ON ts.doc_id = d.id
        WHERE pa.answered_at >= ?
@@ -1665,11 +1757,15 @@ module.exports = {
     const domains = new Set([...attBy.keys(), ...weakBy.keys()])
     return [...domains].map((domain) => {
       const att = attBy.get(domain) || {}
+      const attempts30d = Number(att.attempts30d) || 0
+      // 正确率口径同 lib/learning-caliber.js accuracy30（整数 0-100）；仅 weakRows 命中的域（窗口无作答）=null
+      const accuracy30d = attempts30d > 0 ? Math.round(((Number(att.correct30d) || 0) / attempts30d) * 100) : null
       return {
         domain,
         attempts7d: Number(att.attempts7d) || 0,
-        attempts30d: Number(att.attempts30d) || 0,
+        attempts30d,
         weakCount: weakBy.get(domain) || 0,
+        accuracy30d,
       }
     })
   },
@@ -1688,12 +1784,15 @@ module.exports = {
     context.registerAgentTool(
       {
         name: 'generate_quiz',
-        description: '读取知识库文档并把内容结构化返回给 Agent（LLM）：按 H2 分节提供原文材料 + 知识点锚点 + 薄弱点信号，并给出出题任务书。应优先把材料委派给「出题官」专家（launch_subagent type=preset, preset=出题官）出题，出题官不可用时你按任务书直接出题。题目生成后调用 generate_questions（generator=出题官，过接地校验+盲答验证双闸门，入库进 SM-2 复习闭环并开启做题会话）。需要高质量深度出题时使用；快速热身挖空可经 start_practice_session 指定文档（即时挖空引擎）。',
+        // P3-1 注册即声明（exposure/rationale 与 tool-exposure.js 基线快照同值——改基线=评审可见）
+        exposure: 'read-only',
+        rationale: '纯读：读文档分节喂料 + 知识点锚点 + 薄弱信号查询，返回出题任务书（LLM 推理在调用方 agent，本工具零写零外联）',
+        description: '读取知识库文档并把内容结构化返回给 Agent（LLM）：按 H2 分节提供原文材料 + 知识点锚点 + 薄弱点信号，并给出出题任务书。应优先把材料委派给「出题官」专家出题——launch_subagent(tasks=[{label:"quiz",type:"preset",preset:"出题官",task:"<下方任务书与材料>"}])，任务文本必须放进 tasks[0].task；出题官不可用时你按任务书直接出题。题目生成后调用 generate_questions（generator=出题官，questions 传题目数组不要字符串化，过接地校验+盲答验证双闸门，入库进间隔重复复习闭环并开启做题会话）。需要高质量深度出题时使用；快速热身挖空可经 start_practice_session 指定文档（即时挖空引擎）。',
         parameters: {
           type: 'object',
           properties: {
             topic: { type: 'string', description: '主题关键词，用于筛选文档' },
-            count: { type: 'number', description: '期望题数，默认 5' }
+            count: { type: 'number', description: '期望题数（可选；不传则按材料规模自定：短文档 3–4 / 中等 5–8 / 长文档 8–15）' }
           }
         }
       },
@@ -1704,7 +1803,6 @@ module.exports = {
           .filter((d) => !keyword || String(d.title || '').toLowerCase().includes(keyword) || String(d.filePath || '').toLowerCase().includes(keyword))
           .slice(0, 3)
         if (matched.length === 0) return { output: '', error: `没有找到与「${args.topic || '任何主题'}」相关的文档` }
-        const wantCount = Math.min(Math.max(Number(args.count) || 5, 1), 15)
 
         // 分节喂料：按 H2 切节，每节独立成材料块（替代 3000 字符一刀截断——尾半篇内容此前从不可考）
         const SECTION_MAX = 2400
@@ -1753,20 +1851,35 @@ module.exports = {
           }
         } catch { /* 薄弱点信号缺失不阻塞出题 */ }
 
+        // 题数自适应（2026-11-30）：调用方未显式给 count 时按材料规模自定——
+        // 短文档（<1500 字或知识点 <3）3–4 题；中等（1500–5000 字或 3–6 知识点）5–8 题；
+        // 长文档（>6 知识点）8–15 题。此前缺省恒 5 题会覆盖调用方任务书里的自适应要求。
+        const materialChars = documents.reduce((n, d) => n + (Array.isArray(d.sections) ? d.sections.reduce((m, s) => m + String(s || '').length, 0) : 0), 0)
+        const kpCount = documents.reduce((n, d) => n + (Array.isArray(d.knowledgePoints) ? d.knowledgePoints.length : 0), 0)
+        const autoCount = kpCount > 6 || materialChars > 5000 ? 10
+          : (kpCount >= 3 || materialChars >= 1500 ? 6 : 3)
+        const sizeLabel = kpCount > 6 || materialChars > 5000 ? '长文档'
+          : (kpCount >= 3 || materialChars >= 1500 ? '中等' : '短文档')
+        const countGiven = Number(args.count) > 0
+        const wantCount = countGiven ? Math.min(Math.max(Number(args.count), 1), 15) : autoCount
+
         const brief = [
-          `出题任务书（共 ${wantCount} 题）：`,
+          countGiven
+            ? `出题任务书（共 ${wantCount} 题）：`
+            : `出题任务书（题数由材料定：本篇按「${sizeLabel}」判档，约 ${materialChars} 字、${kpCount} 个知识点 → 建议 ${wantCount} 题；可在区间内微调）：`,
           '1. 答案先行：每题先从材料摘出唯一可考要点作为答案，再针对它构造题干；',
           '2. sourceSnippet 逐字摘自材料，禁止改写/拼凑（落库时有接地校验，不符即拒收）；',
-          '3. 题型覆盖 记忆/理解/应用 三层；每题尽量提供 knowledgePointTitle（优先用材料中的知识点锚点）；',
+          '3. 题型覆盖至少 3 种（单选/多选/判断/排序/短答），禁止全部为挖空填空——按知识性质选型：定义/事实→单选或判断，辨析/多要点→多选，流程步骤→排序，综合理解→短答；每题尽量提供 knowledgePointTitle（优先用材料中的知识点锚点）；',
           weakPoints.length > 0 ? `4. 薄弱点加权：以下薄弱题对应的知识点至少出 ${Math.ceil(wantCount * 0.4)} 题——${weakPoints.map((w) => `《${w.documentTitle}》${w.question}…`).join('；')}` : '4. 无薄弱点信号，按材料均衡出题；',
           '5. 选择题干扰项取同概念域/常见误解，长度相近，正确答案位置随机分布；',
-          '6. 生成后调用 generate_questions（generator=出题官）入库进 SM-2 复习闭环并开启做题会话，拒收题目按原因修正后至多补生成一轮。',
+          '6. 生成后调用 generate_questions（generator=出题官）入库进间隔重复复习闭环并开启做题会话，拒收题目按原因修正后至多补生成一轮。',
+          countGiven ? '' : '7. 题量与理由一并说明（如「本篇 4 个知识点、约 2600 字 → 6 题」）。',
         ].filter(Boolean).join('\n')
 
         return {
           output: [
             `已读取 ${documents.length} 篇文档（分节材料 + ${documents.reduce((n, d) => n + d.knowledgePoints.length, 0)} 个知识点锚点）。`,
-            '请优先委派「出题官」专家出题：launch_subagent（type=preset, preset=出题官，task 含下方任务书与材料）；出题官不可用则你按任务书直接出题。最后调用 generate_questions 入库并开练。',
+            '请优先委派「出题官」专家出题：launch_subagent(tasks=[{label:"quiz",type:"preset",preset:"出题官",task:"下方任务书与材料"}])；出题官不可用则你按任务书直接出题。最后调用 generate_questions(questions=[...]) 入库并开练。',
             brief,
           ].join('\n\n'),
           result: { instructions: brief, documents, weakPoints }
@@ -1785,7 +1898,13 @@ module.exports = {
   pageMistakeAttribution,
   startConceptPractice,
   startBankPractice,
+  walkQuiz,
+  walkEdgeSuggest,
+  dismissDueDoc,
+  undismissDueDoc,
+  probeDueEligibility,
   practiceQuestion,
+  getMobileTodayProjection,
   restoreBankQuestion,
   retireBankQuestion,
   pagePurgeRetired,

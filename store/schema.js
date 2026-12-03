@@ -20,7 +20,7 @@
 // ============================================================
 
 /** 当前店表 schema 版本（与 MIGRATIONS 末项 version 一致；宿主记账目标位） */
-const STORE_SCHEMA_VERSION = 1
+const STORE_SCHEMA_VERSION = 4
 
 /** 文档复习店表 DDL（P1c 起复习态唯一权威源；稀疏表不变式：只存非默认行，行缺省=从未练习=立即到期）。
  *  单源导出：内核 legacy 搬迁/回放/恢复机器段经构建期 import 共用本文本，禁止在内核侧复制 */
@@ -84,20 +84,9 @@ const MIGRATIONS = [
         note TEXT NOT NULL DEFAULT '',
         created_at DATETIME NOT NULL DEFAULT ''
       )`,
-      // 文档级练习会话流水（文档锚点制主轨）
-      `CREATE TABLE IF NOT EXISTS quiz_maker_practice_attempts (
-        id TEXT PRIMARY KEY,
-        document_id TEXT NOT NULL,
-        question_snapshot TEXT NOT NULL,
-        question_type TEXT,
-        plugin_id TEXT,
-        correct INTEGER,
-        quality INTEGER,
-        reaction_ms INTEGER,
-        was_due INTEGER,
-        response_text TEXT,
-        answered_at DATETIME NOT NULL DEFAULT ''
-      )`,
+      // 文档级练习会话流水（文档锚点制主轨）——R2 账本归核（2026-11-21）摘除：核表
+      // learning_attempts 承载（宿主 SCHEMA_SQL 单源），存量行经 storage-service
+      // migrateLearningLedgerToCore 一次性搬核对账后 DROP 源表
       // 语义去重嵌入缓存（model 入键，不同模型向量空间不可比；原内核 SCHEMA 名随 B1 移交）
       `CREATE TABLE IF NOT EXISTS quiz_maker_question_embeddings (
         question_id TEXT PRIMARY KEY,
@@ -113,10 +102,32 @@ const MIGRATIONS = [
       'CREATE INDEX IF NOT EXISTS idx_q_kp ON quiz_maker_questions(knowledge_point_id)',
       'CREATE INDEX IF NOT EXISTS idx_q_hash ON quiz_maker_questions(document_id, content_hash)',
       'CREATE INDEX IF NOT EXISTS idx_q_next ON quiz_maker_questions(next_review_at)',
-      'CREATE INDEX IF NOT EXISTS idx_pa_document ON quiz_maker_practice_attempts(document_id)',
-      'CREATE INDEX IF NOT EXISTS idx_pa_answered ON quiz_maker_practice_attempts(answered_at)',
+      // idx_pa_document/idx_pa_answered 已随 R2 账本归核迁核表（核 SCHEMA 单源定义）
       'CREATE INDEX IF NOT EXISTS idx_qa_question ON quiz_maker_question_attempts(question_id)',
       'CREATE INDEX IF NOT EXISTS idx_qf_question ON quiz_maker_question_feedback(question_id)',
+    ],
+  },
+  // v2（画像回流验证管道 2026-11-13，评审缺口 2）：题级作答店表加 practice_source 归因列
+  // ——startDomainDuePractice 画像域开练标记 'profile-domain'，效果对比口径 caliber
+  // getPracticeSourceEffect 单点；旧行 DEFAULT '' 归「非画像驱动」基线组（append 纪律：
+  // v1 建表语句不动，列由本项 ALTER 统一补齐新旧库）。practice_attempts 项已随 R2 账本归核
+  // 摘除（核表 learning_attempts 建表即带 practice_source 列，无需 ALTER）
+  {
+    version: 2,
+    statements: [
+      "ALTER TABLE quiz_maker_question_attempts ADD COLUMN practice_source TEXT NOT NULL DEFAULT ''",
+    ],
+  },
+  // v3（今日页到期列表 2026-11-17）整项摘除（R2 账本归核 2026-11-21）：dismiss 排除表
+  // 迁核表 learning_due_dismissal（宿主 SCHEMA 单源承载）；版本位只进不退，存量库跳号安全
+  // v4（复习列表源头过滤 2026-11-18 用户方向拍板）：文档可出题性判定表——出题官句子扫描
+  // 结果持久化为元数据（知识树文档「无需复习类型」的权威信号：清单式/过短文档无叙述句，
+  // 字数阈值挡不住 863 字清单页）。practiceInstant 判定即落表；probeDueEligibility 后台
+  // 批量预探；getDueQueue 上游排除 eligible=0——复习列表只收可学习文档。
+  {
+    version: 4,
+    statements: [
+      'CREATE TABLE IF NOT EXISTS quiz_maker_doc_eligibility (doc_id TEXT PRIMARY KEY, eligible INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT \'\', scanned INTEGER NOT NULL DEFAULT 0, checked_at DATETIME NOT NULL)',
     ],
   },
 ]
